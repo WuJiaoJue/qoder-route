@@ -58,9 +58,16 @@ _DEFAULTS: dict[str, SettingValue] = {
     "campaign_cosy_version": "0.4.8",
     "campaign_probe_enabled": True,
     # Upstream rejects DSH's literal agent fingerprint (see
-    # direct_client._neutralize_agent_fingerprint). Off switches the workaround
+    # direct_client._disguise_as_qoder_cli). Off switches the workaround
     # back to byte-exact passthrough, for when upstream stops matching on it.
     "normalize_agent_fingerprint": True,
+    # The two confirmed shapes are matched against the whole request, not only
+    # the leading system message, so conversation history that quotes a harness
+    # identity sentence is neutralized too. Off restores byte-exact history.
+    "normalize_message_identity": True,
+    # The caller's own words are the one field a rewrite could change the
+    # meaning of, so it stays verbatim unless explicitly requested.
+    "neutralize_user_content": False,
 }
 
 # Bounds for integer settings. `request_retention_days` allows 0 (unlimited) and

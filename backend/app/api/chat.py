@@ -99,6 +99,39 @@ def classify_chat_error(message: str, error_scope: str | None = None) -> str:
     return "account"
 
 
+# Transport failures to the upstream host, as distinct from local infrastructure
+# faults (signer errors, decoding errors). The distinction matters because a
+# transport fault is worth another account or another attempt while a local fault
+# is not. `direct_client` formats these as "upstream request failed: <Type>: ..."
+# via `_describe_exception`, so match on the exception type names it can emit.
+_UPSTREAM_TRANSPORT_MARKERS = (
+    "upstream request failed",
+    "writetimeout",
+    "readtimeout",
+    "connecttimeout",
+    "pooltimeout",
+    "remoteprotocolerror",
+    "connecterror",
+    "readerror",
+    "writeerror",
+    "remotedisconnected",
+    "protocolerror",
+)
+
+
+def is_upstream_transport_failure(message: str) -> bool:
+    """True when the failure was the hop to the infer host, not our own stack.
+
+    Deliberately narrow: a signer error or a local decode failure is a
+    infrastructure fault and must keep surfacing as 503 without burning more
+    attempts on a different account.
+    """
+    normalized = (message or "").strip().casefold()
+    if "signer" in normalized or "decode" in normalized or "base64" in normalized:
+        return False
+    return any(marker in normalized for marker in _UPSTREAM_TRANSPORT_MARKERS)
+
+
 def _client_session_id(headers: Mapping[str, str]) -> str | None:
     """Read the stable conversation id emitted by OpenCode.
 
@@ -309,6 +342,17 @@ async def chat_completions(
                     msg = first.get("message", "upstream error")
                     error_kind = classify_chat_error(msg, first.get("error_scope"))
                     if error_kind == "infrastructure":
+                        # A transport failure on the way to the upstream
+                        # (WriteTimeout / RemoteProtocolError / ReadTimeout) is
+                        # not a local infrastructure problem: the signer worked,
+                        # the request was built, and only the hop to *.qoder.sh
+                        # broke. Returning 503 there gives the client no retry
+                        # at all, which is how a 2-second hiccup surfaced as a
+                        # dead turn. Swap accounts instead while candidates
+                        # remain; the last one still surfaces the 503.
+                        if is_upstream_transport_failure(msg) and len(tried_ids) < MAX_SWAP_ATTEMPTS:
+                            trace.emit("warn", f"upstream transport failure — swapping account: {msg[:120]}", phase="swap", outcome="infra")
+                            continue
                         trace.emit("error", f"local infrastructure error: {msg[:200]}", phase="error", outcome=log_outcome(error_kind, msg))
                         raise HTTPException(status_code=first.get("status") or 503, detail=msg)
                     if error_kind == "model_queue":
@@ -429,6 +473,10 @@ async def chat_completions(
             if error_msg is not None:
                 error_kind = classify_chat_error(error_msg, error_scope)
                 if error_kind == "infrastructure":
+                    if is_upstream_transport_failure(error_msg) and len(tried_ids) < MAX_SWAP_ATTEMPTS:
+                        trace.emit("warn", f"upstream transport failure — swapping account: {error_msg[:120]}", phase="swap", outcome="infra")
+                        queue_swap = True
+                        break
                     trace.emit("error", f"local infrastructure error: {error_msg[:200]}", phase="error", outcome=log_outcome(error_kind, error_msg))
                     raise HTTPException(status_code=error_status or 503, detail=error_msg)
                 if error_kind == "quota":

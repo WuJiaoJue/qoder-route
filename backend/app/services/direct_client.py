@@ -57,8 +57,15 @@ def _get_signer() -> httpx.AsyncClient:
 def _get_upstream() -> httpx.AsyncClient:
     global _upstream_client
     if _upstream_client is None:
+        # `write` bounds the upload of the request body. Measured bodies reach
+        # ~210 KB (223 tools); at a normal 3-9s round trip a stalled upload means
+        # the peer stopped reading, not that we are slow. Leaving write at the
+        # 300s default turns a transient stall into a 5-minute turn that the
+        # client abandons long before we notice (2026-12-03: three consecutive
+        # WriteTimeouts at exactly 300s each). Keep `read` generous — a long
+        # completion legitimately streams for minutes.
         _upstream_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(300, connect=20),
+            timeout=httpx.Timeout(300, connect=20, write=60),
             limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
             http2=False,
             # OpenSSL 3.5's default PQ ClientHello is dropped on the path to
@@ -388,6 +395,63 @@ def _disguise_as_qoder_cli(text: str) -> str:
     return body
 
 
+# Upstream is confirmed to match two literal shapes, not one: a `You are
+# <brand>,` opener and a `powered by <brand>.` clause (measured here on
+# 2026-11-23, and independently by qoder2api-hub's docs/configuration.md the
+# same day, which names both forms). The rewrite above only sees the leading
+# system messages, so a request whose opener reads as Qoder can still carry a
+# harness fingerprint further down the same payload -- in history that quotes
+# it. An assistant answer describing its own prompt is the common source, and
+# that byte sequence is the subject of the conversation, so it is broken up by
+# inserting one space before the closing punctuation rather than deleted: the
+# literal match fails and the sentence stays readable and answerable.
+#
+# Deliberately not rewritten outside those two shapes: a bare brand mention
+# ("DeepSeek Harness" in prose) is usually the topic the caller is asking
+# about, and no field is rewritten for role == "tool" -- a tool result is
+# observed data, and editing it makes the model read bytes that were never in
+# the file it asked about.
+#
+# Both patterns require the punctuation to sit flush against a proper-noun
+# brand token, so an already-spaced sentence cannot match again -- the transform
+# is idempotent -- and ordinary prose ("powered by machine learning", the
+# persona line "powered by the qfmodel model") is left alone. Brand tokens are
+# matched case-sensitively on purpose: an IGNORECASE sweep rewrites common nouns
+# and would corrupt the very sentence the caller is asking about.
+_BRAND_TOKEN = r"[A-Z][A-Za-z0-9.+-]*(?: [A-Z][A-Za-z0-9.+-]*)*"
+_IDENTITY_SHAPES = (
+    (re.compile(rf"\b(You are {_BRAND_TOKEN}),"), r"\1 ,"),
+    (re.compile(rf"\b(powered by (?:the )?{_BRAND_TOKEN})\.(?![A-Za-z0-9])"), r"\1 ."),
+)
+
+
+def neutralize_identity(text: str) -> tuple[str, int]:
+    """Break harness identity shapes in `text`; report the new text and hits."""
+    if not text:
+        return text, 0
+    out = text
+    hits = 0
+    for pattern, repl in _IDENTITY_SHAPES:
+        out, n = pattern.subn(repl, out)
+        hits += n
+    return (out, hits) if hits else (text, 0)
+
+
+def _identity_neutralizer() -> bool:
+    return bool(settings_service.get("normalize_message_identity"))
+
+
+def _neutralize_for_role(role: str) -> bool:
+    """Whether identity shapes are rewritten in this role's text. A tool result
+    is observed data and is never edited; the caller's own words stay verbatim
+    unless the caller opted in, since rewriting a question can change it.
+    Single definition on purpose -- chat_context carries its own copy of the
+    last user text, and two copies of one value must not disagree."""
+    if not _identity_neutralizer() or role == "tool":
+        return False
+    return role != "user" or bool(settings_service.get("neutralize_user_content"))
+
+
 def _context_strings(messages: list[dict]) -> tuple[str, str]:
     leading_system: list[str] = []
     for message in messages:
@@ -412,6 +476,10 @@ def _context_strings(messages: list[dict]) -> tuple[str, str]:
         if user_text:
             last_user_text = user_text
             break
+    if last_user_text and _neutralize_for_role("user"):
+        # Same text the normalized history now carries, so the chat_context copy
+        # and the business label match it instead of contradicting it.
+        last_user_text = neutralize_identity(last_user_text)[0]
     return system_prompt, last_user_text
 
 
@@ -565,6 +633,9 @@ def _build_body(messages: list[dict], model_key: str, tools: Optional[list[dict]
 def _normalize_message(m: dict) -> dict:
     out: dict[str, Any] = {"role": m.get("role", "user")}
     content = m.get("content")
+    # Which fields may carry a rewritten identity sentence; see
+    # _neutralize_for_role for the rule and why it is defined once.
+    touch = _neutralize_for_role(out["role"])
     embedded_reasoning: list[str] = []
     embedded_signature: Optional[str] = None
     embedded_reasoning_item: Optional[dict[str, Any]] = None
@@ -575,7 +646,10 @@ def _normalize_message(m: dict) -> dict:
                 continue
             t = p.get("type")
             if t == "text":
-                parts.append({"type": "text", "text": p.get("text", "")})
+                text = p.get("text", "")
+                if touch and isinstance(text, str):
+                    text = neutralize_identity(text)[0]
+                parts.append({"type": "text", "text": text})
             elif t == "image_url":
                 iu = p.get("image_url") or {}
                 parts.append({"type": "image_url", "image_url": {"url": iu.get("url", "")}})
@@ -606,6 +680,8 @@ def _normalize_message(m: dict) -> dict:
         out["content"] = parts if parts else ""
     else:
         out["content"] = content if content is not None else ""
+        if touch and isinstance(out["content"], str):
+            out["content"] = neutralize_identity(out["content"])[0]
     if m.get("name"):
         out["name"] = m["name"]
     if m.get("role") == "assistant" and m.get("tool_calls"):
@@ -638,12 +714,25 @@ def _normalize_message(m: dict) -> dict:
         # Signatures cover the exact concatenated thinking bytes.  The native
         # converter inserts no separator between adjacent thinking blocks.
         reasoning_content = "".join(embedded_reasoning)
+    reasoning_rewritten = False
     if reasoning_content is not None:
+        if touch and isinstance(reasoning_content, str):
+            reasoning_content, hits = neutralize_identity(reasoning_content)
+            reasoning_rewritten = hits > 0
         out["reasoning_content"] = reasoning_content
 
     reasoning_signature = m.get("reasoning_content_signature") or m.get("signature")
     if reasoning_signature is None:
         reasoning_signature = embedded_signature
+    # A signature commits to the exact thinking bytes. Sending the original
+    # signature beside edited thinking text is a self-contradiction upstream can
+    # only read as tampering, so a rewrite gives the signature up rather than
+    # ship a mismatched pair: that turn loses its reasoning continuation, which
+    # is the lesser failure. Only the Anthropic-facing route round-trips
+    # signatures today; the OpenAI route DSH drives arrives without them, so
+    # normally this costs nothing.
+    if reasoning_rewritten:
+        reasoning_signature = None
     if reasoning_signature is not None:
         out["reasoning_content_signature"] = reasoning_signature
 
@@ -659,6 +748,20 @@ def _normalize_message(m: dict) -> dict:
             "summary": [{"type": "summary_text", "text": reasoning_content}],
         }
     if reasoning_item is not None:
+        # A caller-supplied reasoning_item carries its own copy of the thinking
+        # text; leaving that copy verbatim while reasoning_content above was
+        # neutralized puts both readings of one turn in the same request.
+        if touch and isinstance(reasoning_item, dict):
+            summary = reasoning_item.get("summary")
+            if isinstance(summary, list):
+                fixed = [
+                    {**s, "text": neutralize_identity(s["text"])[0]}
+                    if isinstance(s, dict) and isinstance(s.get("text"), str)
+                    else s
+                    for s in summary
+                ]
+                if fixed != summary:
+                    reasoning_item = {**reasoning_item, "summary": fixed}
         out["reasoning_item"] = reasoning_item
     return out
 
