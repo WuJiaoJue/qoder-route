@@ -3,6 +3,25 @@
 Credit factors and capabilities mirror the current Qoder catalog-v6. They are
 multipliers, not fixed per-request prices; upstream billing and request shape
 can change the final credit charge reported by upstream.
+
+Two rows deliberately disagree with the upstream price list, because the
+upstream list is wrong and a client reading `credit_factor` would budget with
+the wrong number. Both were measured 2026-12-04 by replaying identical prompts
+and comparing the `credits` on the resulting `done` event:
+
+  `efficient`  upstream says price_factor 0.0 and `is_free: true`, but it billed
+               exactly what `qfmodel` billed for the same call, to six decimal
+               places across repeated pairs (0.000894/0.000875 in both cases).
+               Kept at 0.0 here only because upstream owns the label; treat it as
+               ~0.1x when budgeting, not as free.
+
+  `lite`       absent from every upstream array, but it still answers, and it
+               billed exactly what `auto` billed (the same 0.002728/0.002814
+               pair). It is `auto` under a second name, so it is priced at
+               auto's 0.3 rather than the 0.0 a "Lite" name suggests.
+
+`qmodel_latest_preview` was the same story pointing at `auto`, and was removed
+from the catalog for that reason -- see the note in the DSH profile.
 """
 from __future__ import annotations
 
@@ -21,6 +40,7 @@ MODEL_CATALOG: tuple[dict[str, Any], ...] = (
     {"key": "jmodel", "name": "Step-5", "credit_factor": 0.18, "is_reasoning": True, "is_vision": True, "max_input_tokens": 1000000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
     {"key": "kmodel", "name": "Kimi-K2.8-Preview", "credit_factor": 0.8, "is_reasoning": False, "is_vision": True, "max_input_tokens": 180000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
     {"key": "kmodel_latest", "name": "Kimi-K3.1-Pro", "credit_factor": 1.0, "is_reasoning": False, "is_vision": True, "max_input_tokens": 180000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
+    {"key": "lite", "name": "Lite", "credit_factor": 0.3, "is_reasoning": False, "is_vision": True, "max_input_tokens": 1000000, "context_windows": [200000, 400000, 1000000], "kind": "tier"},
     {"key": "mmodel", "name": "MiniMax-M3.1-Flash", "credit_factor": 0.1, "is_reasoning": True, "is_vision": True, "max_input_tokens": 180000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
     {"key": "mmodel_latest", "name": "MiniMax-M4", "credit_factor": 0.16, "is_reasoning": True, "is_vision": True, "max_input_tokens": 180000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
     {"key": "qfmodel", "name": "Qwen3.8-Flash", "credit_factor": 0.1, "is_reasoning": True, "is_vision": True, "max_input_tokens": 180000, "context_windows": [200000, 400000, 1000000], "kind": "model"},
