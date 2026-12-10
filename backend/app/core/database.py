@@ -86,6 +86,8 @@ async def _migrate_account_quota_columns(conn):
         "dedicated_resource_expires_at": "FLOAT",
         "org_resource_remaining": "FLOAT",
         "org_resource_cap": "FLOAT",
+        "add_on_remaining": "FLOAT",
+        "add_on_total": "FLOAT",
         "org_id": "VARCHAR(64)",
         "org_name": "VARCHAR(128)",
     }

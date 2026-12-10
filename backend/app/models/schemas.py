@@ -78,6 +78,9 @@ class AccountOut(BaseModel):
     dedicated_resource_expires_at: Optional[float] = None
     org_resource_remaining: Optional[float] = None
     org_resource_cap: Optional[float] = None
+    add_on_remaining: Optional[float] = None
+    add_on_total: Optional[float] = None
+    spendable_total: Optional[float] = None
     org_id: Optional[str] = None
     org_name: Optional[str] = None
     available_credits: Optional[float] = None

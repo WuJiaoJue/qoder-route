@@ -49,14 +49,14 @@ def _below_reserve(acc: Account, free_model: bool) -> bool:
     reserve = acc.reserve_credits
     if not isinstance(reserve, (int, float)) or reserve <= 0:
         return False
-    remaining = acc.quota_remaining
+    # Same balance list the SQL gate uses: the three pools upstream sums for its
+    # own exhausted check, plus the per-surface package. If these two disagree
+    # a reserved account can win ordering and then be skipped.
+    spendable = acc.spendable_total
     dedicated = acc.dedicated_resource_remaining
-    known = [v for v in (remaining, dedicated) if isinstance(v, (int, float))]
+    known = [v for v in (spendable, dedicated) if isinstance(v, (int, float))]
     if not known:
         return False
-    # Count the dedicated package: it is spendable, so an account that still has
-    # package credits is not "below the reserve" just because the plan quota is
-    # gone. An account with plan quota 0 and a 958-credit package passes this.
     return float(sum(known)) <= float(reserve)
 
 
@@ -84,13 +84,21 @@ def _row_is_routable(
     # account serving a free model may be parked yet still routable.
     if not acc.is_active:
         return False
+    # `is_available` is our own parked flag. It is set when the plan quota runs
+    # out, which is only one of the three pools: a row parked that way can still
+    # hold an org pool or a top-up, and upstream serves it (jue wu answered 3/3
+    # with 500 shared credits while parked). So a standing balance un-parks it.
     if not acc.is_available and not (free_model and acc.is_paid):
-        return False
+        if (acc.spendable_total or 0) <= 0 and not isinstance(acc.dedicated_resource_remaining, (int, float)):
+            return False
     # Exhausted parked accounts stay parked for paid models; a free model on a
     # paid account is allowed through (upstream charges 0 credits). Free-tier
     # parked accounts stay parked (upstream quota error → park → excluded).
+    # Same rule as the SQL gate: the upstream flag covers the plan quota only,
+    # so a standing org/top-up balance keeps the row routable.
     if acc.is_quota_exceeded and not (free_model and acc.is_paid):
-        return False
+        if (acc.spendable_total or 0) <= 0:
+            return False
     if acc.cooldown_until is not None and acc.cooldown_until > now:
         return False
     if acc.consecutive_failures >= settings.max_consecutive_failures:
@@ -98,12 +106,16 @@ def _row_is_routable(
     # Free-tier accounts: the quota API cannot see personal resource packs,
     # so the local credit gate does not apply to them; upstream errors are
     # the real feedback loop (quota error → park → excluded until refresh).
+    # Mirror the SQL gate exactly: upstream's exhausted check sums
+    # userQuota + addOnQuota + orgResourcePackage, and the per-surface package
+    # keeps its own allowance.
+    spendable = acc.spendable_total
+    dedicated = acc.dedicated_resource_remaining
     if (
         acc.quota_remaining is not None
-        and acc.quota_remaining <= 0
+        and (spendable or 0) <= 0
+        and not isinstance(dedicated, (int, float))
         and not ((free_model and acc.is_paid) or not acc.is_paid)
-        # A package balance is spendable, so a row is not empty while it has one.
-        and not isinstance(acc.dedicated_resource_remaining, (int, float))
     ):
         return False
     # Operator reserve: stop spending a paid account before it is drained.
@@ -315,15 +327,53 @@ class AccountPool:
             stmt = (
                 select(Account)
                 .where(Account.is_active == True, Account.enabled == True)
-                .where(Account.is_available == True)
-                .where(Account.is_quota_exceeded == False)
+                # Parked rows still holding a shared pool or top-up stay
+                # eligible; see `_row_is_routable` for why.
+                .where(
+                    (Account.is_available == True)
+                    | (
+                        func.coalesce(Account.quota_remaining, 0)
+                        + func.coalesce(Account.add_on_remaining, 0)
+                        + func.coalesce(Account.org_resource_remaining, 0)
+                        + func.coalesce(Account.dedicated_resource_remaining, 0)
+                        > 0
+                    )
+                )
+                # `isQuotaExceeded` from upstream only covers the PLAN quota. Its
+                # own exhausted check is
+                # `isQuotaExceeded || (userQuota + addOnQuota + orgResourcePackage) <= 0`
+                # (qodercli's Hut/IMe), so a row flagged exceeded while an org
+                # pool or top-up still stands is served upstream — jue wu
+                # answered 3/3 with 500 shared credits while flagged exceeded.
+                # Gate on the sum, not on the flag.
+                .where(
+                    (Account.is_quota_exceeded == False)
+                    | (
+                        func.coalesce(Account.quota_remaining, 0)
+                        + func.coalesce(Account.add_on_remaining, 0)
+                        + func.coalesce(Account.org_resource_remaining, 0)
+                        > 0
+                    )
+                )
                 .where(
                     (Account.quota_remaining == None)
-                    | (Account.quota_remaining > 0)
-                    # A dedicated package is a separate balance, so an account
-                    # whose plan quota is 0 but whose package still holds credits
-                    # is not empty. The allowance is capped at the package's own
-                    # size, so this only rescues rows that genuinely have one.
+                    # Upstream's own "exhausted" check is
+                    # userQuota + addOnQuota + orgResourcePackage (qodercli's
+                    # IMe), so a plan quota of 0 with an org pool still standing
+                    # is not empty. Leaving orgResourcePackage out of this
+                    # comparison is what emptied the pool on 2026-12-10:
+                    # nrzgd88 and qoder 2 sat at 0/3000 quota with 500 shared
+                    # credits each and were excluded from routing.
+                    | (
+                        func.coalesce(Account.quota_remaining, 0)
+                        + func.coalesce(Account.add_on_remaining, 0)
+                        + func.coalesce(Account.org_resource_remaining, 0)
+                        > 0
+                    )
+                    # A dedicated package is per-surface, so it gets its own
+                    # allowance rather than joining the sum: it pays for Qoder
+                    # Bot runs, not for a qfmodel chat, so adding it here would
+                    # claim reachable credits that a chat cannot spend.
                     | (func.coalesce(Account.dedicated_resource_remaining, 0) > 0)
                     # Free-tier rows carry a 0/0 quota that hides personal
                     # resource-pack credits; let upstream verdicts gate them.
@@ -357,7 +407,9 @@ class AccountPool:
                 | (Account.reserve_credits <= 0)
                 | (Account.quota_remaining == None)
                 | (
-                    (Account.quota_remaining or 0)
+                    func.coalesce(Account.quota_remaining, 0)
+                    + func.coalesce(Account.add_on_remaining, 0)
+                    + func.coalesce(Account.org_resource_remaining, 0)
                     + func.coalesce(Account.dedicated_resource_remaining, 0)
                     > Account.reserve_credits
                 )
@@ -443,6 +495,8 @@ class AccountPool:
                 "dedicated_resource_total": "dedicated_resource_total",
                 "dedicated_resource_name": "dedicated_resource_name",
                 "dedicated_resource_expires_at": "dedicated_resource_expires_at",
+                "add_on_remaining": "add_on_remaining",
+                "add_on_total": "add_on_total",
                 "org_resource_remaining": "org_resource_remaining",
                 "org_resource_cap": "org_resource_cap",
                 "org_id": "org_id",

@@ -63,9 +63,12 @@ function QuotaBar({ acc }: { acc: Account }) {
 
   const total = acc.quota_total
   const used = acc.quota_used ?? (acc.quota_remaining != null ? total - acc.quota_remaining : 0)
-  const remaining = acc.quota_remaining ?? (total - used)
+  // "left" is the spendable balance, not just the plan quota. Upstream's own
+  // exhausted check sums the plan quota, purchased top-ups and the shared org
+  // pool, so an account at 0/3000 with 500 shared credits is not empty.
+  const remaining = acc.spendable_total ?? acc.quota_remaining ?? (total - used)
   const pct = total > 0 ? Math.min(used / total, 1) : 0
-  const exhausted = acc.is_quota_exceeded || remaining <= 0
+  const exhausted = (acc.is_quota_exceeded || remaining <= 0) && acc.dedicated_resource_remaining == null
   // Credits the plan quota does not cover. Shown separately rather than added
   // into "left": each pool is spendable on a different surface (a qbot package
   // pays for Qoder Bot runs, the org pool only once the plan quota is gone), so
@@ -82,7 +85,10 @@ function QuotaBar({ acc }: { acc: Account }) {
         }
       : null,
     acc.org_resource_remaining != null && (acc.org_resource_cap ?? 0) > 0
-      ? { label: '组织资源包', remaining: acc.org_resource_remaining, total: acc.org_resource_cap, expires: null }
+      ? { label: '组织资源包（全组织共享）', remaining: acc.org_resource_remaining, total: acc.org_resource_cap, expires: null }
+      : null,
+    acc.add_on_remaining != null && (acc.add_on_total ?? 0) > 0
+      ? { label: '加购额度', remaining: acc.add_on_remaining, total: acc.add_on_total, expires: null }
       : null,
   ].filter((b): b is NonNullable<typeof b> => b !== null)
 

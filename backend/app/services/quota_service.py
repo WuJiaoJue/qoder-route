@@ -196,6 +196,16 @@ def _parse_extra_credits(detail: dict) -> dict:
         out["dedicated_resource_expires_at"] = float(expires) / 1000 if isinstance(expires, (int, float)) and expires > 0 else None
         out["dedicated_resource_count"] = len(packages)
 
+    # addOnQuota: purchased top-up. Reported on the same payload as the plan
+    # quota, and upstream's exhausted check adds it in, so it belongs with the
+    # spendable balance rather than with the per-surface packages.
+    addon = detail.get("addOnQuota")
+    if isinstance(addon, dict):
+        remaining = addon.get("remaining")
+        total = addon.get("total", addon.get("cap"))
+        out["add_on_remaining"] = float(remaining) if isinstance(remaining, (int, float)) else None
+        out["add_on_total"] = float(total) if isinstance(total, (int, float)) else None
+
     org = detail.get("orgResourcePackage")
     if isinstance(org, dict):
         remaining = org.get("remaining")

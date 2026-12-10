@@ -36,6 +36,9 @@ export interface Account {
   dedicated_resource_expires_at: number | null
   org_resource_remaining: number | null
   org_resource_cap: number | null
+  add_on_remaining: number | null
+  add_on_total: number | null
+  spendable_total: number | null
   org_id: string | null
   org_name: string | null
   available_credits: number | null

@@ -100,31 +100,45 @@ class Account(Base):
     # The organisation the shared pool belongs to. Needed to count that pool
     # once instead of once per member: every account in an org reports the same
     # 500/500, so summing per account would multiply it by the member count.
+    # Purchased top-up credits. Upstream's own "exhausted" check adds this to
+    # the plan quota and the org pool (qodercli's IMe), so it is spendable on
+    # the same surfaces as the plan quota.
+    add_on_remaining = Column(Float, nullable=True)
+    add_on_total = Column(Float, nullable=True)
     org_id = Column(String(64), nullable=True)
     org_name = Column(String(128), nullable=True)
 
     @property
-    def available_credits(self):
-        """Everything this account can still spend, or None if unknown.
+    def spendable_total(self):
+        """Credits upstream will draw on, summed the way its own CLI sums them.
 
-        The plan quota and the two package pools are not interchangeable — each
-        is spendable on a different surface — so this is a *display* total, not
-        a routing input. `> 0` here does not mean a paid chat will be served;
-        it means the account is not empty. ``account_pool._row_is_routable``
-        deliberately gates on ``quota_remaining`` alone.
+        qodercli decides "exhausted" with
+        ``userQuota.remaining + addOnQuota.remaining + orgResourcePackage.remaining``
+        (its ``IMe``/``Hut`` pair), so these three pools are interchangeable to
+        that check and adding them is correct for "is this account empty".
+
+        ``dedicated_resource_remaining`` is deliberately excluded: it is a
+        per-surface campaign grant ("Qoder Bot 专属积分" covers Qoder Bot runs,
+        not a qfmodel chat), so counting it here would claim spendable credits
+        that a chat cannot reach. It gets its own routing allowance instead.
 
         Returns None when no balance is known at all, so a caller can tell
         "not reported" from "reported zero".
         """
-        parts = [
-            self.quota_remaining,
-            self.dedicated_resource_remaining,
-            self.org_resource_remaining,
-        ]
+        parts = [self.quota_remaining, self.add_on_remaining, self.org_resource_remaining]
         known = [p for p in parts if isinstance(p, (int, float))]
         if not known:
             return None
         return float(sum(known))
+
+    @property
+    def available_credits(self):
+        """Display total across every pool. Not a routing input."""
+        spendable = self.spendable_total
+        dedicated = self.dedicated_resource_remaining
+        if spendable is None and not isinstance(dedicated, (int, float)):
+            return None
+        return float((spendable or 0.0) + (dedicated if isinstance(dedicated, (int, float)) else 0.0))
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

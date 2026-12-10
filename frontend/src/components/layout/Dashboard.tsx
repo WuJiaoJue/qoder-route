@@ -256,6 +256,10 @@ export function Dashboard() {
     ...(pool?.accounts ?? []).map((a) => a.dedicated_resource_remaining),
     ...Array.from(orgPools.values()),
   ].filter((v): v is number => typeof v === 'number' && v > 0)
+  // Spendable balance = plan quota + purchased top-ups + shared org pool, the
+  // same sum upstream uses for its exhausted check. `creditsLeft` above counts
+  // only the plan quota; this is what the pool can actually still spend.
+  const spendableLeft = (pool?.accounts ?? []).reduce((s, a) => s + (a.spendable_total ?? 0), 0)
   const extraCreditsTotal = extraCredits.reduce((s, v) => s + v, 0)
 
   const series = activity?.series ?? []
@@ -299,6 +303,11 @@ export function Dashboard() {
                   {extraCreditsTotal > 0 && (
                     <span className="text-neutral-400">
                       {' '}+{Math.round(extraCreditsTotal).toLocaleString()} in packages
+                    </span>
+                  )}
+                  {spendableLeft > creditsLeft && (
+                    <span className="ml-1 text-neutral-300 tabular-nums" title="plan quota + top-ups + shared org pool">
+                      ({(Math.round(spendableLeft)).toLocaleString()} spendable)
                     </span>
                   )}
                 </div>
