@@ -148,22 +148,43 @@ function QuotaBar({ acc }: { acc: Account }) {
           )}
         </span>
       </div>
-      <div className="divide-y divide-white/[0.04]">
+      <div className="space-y-1.5">
         {pools.map((pool) => {
           const done = pool.remaining != null && pool.remaining <= 0
+          // A bar per pool, each against its OWN total. Drawn as "used", the
+          // same direction as the pool credits bar above, so the page has one
+          // reading: fuller means more spent.
+          const denom = pool.total != null && pool.total > 0 ? pool.total : null
+          const usedPct =
+            denom != null && pool.remaining != null
+              ? Math.min(Math.max((denom - pool.remaining) / denom, 0), 1)
+              : 0
           return (
-            <div key={pool.label} className="flex items-center justify-between py-[3px] text-[10px]">
-              <span className="flex min-w-0 items-center gap-1 text-neutral-500">
-                <span className="truncate" title={pool.label}>{pool.label}</span>
-                {pool.note && <span className="shrink-0 text-neutral-600">· {pool.note}</span>}
-              </span>
-              <span className={`shrink-0 tabular-nums ${done ? 'text-neutral-600' : 'text-neutral-300'}`}>
-                {pool.remaining != null && pool.total != null
-                  ? `${Math.round(pool.remaining)} / ${Math.round(pool.total)}`
-                  : pool.remaining != null
-                    ? `${Math.round(pool.remaining)} left`
-                    : '—'}
-              </span>
+            <div key={pool.label}>
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="flex min-w-0 items-center gap-1 text-neutral-500">
+                  <span className="truncate" title={pool.label}>{pool.label}</span>
+                  {pool.note && <span className="shrink-0 text-neutral-600">· {pool.note}</span>}
+                </span>
+                <span className={`shrink-0 tabular-nums ${done ? 'text-neutral-600' : 'text-neutral-300'}`}>
+                  {pool.remaining != null && pool.total != null
+                    ? `${Math.round(pool.remaining)} / ${Math.round(pool.total)}`
+                    : pool.remaining != null
+                      ? `${Math.round(pool.remaining)} left`
+                      : '—'}
+                </span>
+              </div>
+              {denom != null && (
+                <div
+                  className="mt-1 h-[3px] rounded-full overflow-hidden"
+                  style={{ background: 'rgba(255,255,255,0.07)' }}
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-700 ease-out"
+                    style={{ width: `${usedPct * 100}%`, background: done ? 'rgba(255,255,255,0.12)' : '#e5e5e5' }}
+                  />
+                </div>
+              )}
             </div>
           )
         })}
