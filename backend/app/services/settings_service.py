@@ -68,6 +68,14 @@ _DEFAULTS: dict[str, SettingValue] = {
     # The caller's own words are the one field a rewrite could change the
     # meaning of, so it stays verbatim unless explicitly requested.
     "neutralize_user_content": False,
+    # Source of the machine-fingerprint values sent upstream (see
+    # services/machine_identity.py). "generated" = per-account values in
+    # native format (default; proven against upstream). "device" = the real
+    # device-level umid triple from ~/.qoder/umid-cache.json, shared across
+    # accounts exactly as native Linux behaves on one machine; falls back to
+    # the stored generated values when cache and binary are unavailable.
+    # Switching needs a service restart to clear the per-PAT identity cache.
+    "machine_identity_source": "generated",
 }
 
 # Bounds for integer settings. `request_retention_days` allows 0 (unlimited) and
@@ -118,6 +126,17 @@ def _normalize_value(key: str, value: object) -> Optional[SettingValue]:
     if key == "routing_strategy" and isinstance(value, str):
         candidate = value.strip().lower()
         if candidate in ROUTING_STRATEGIES:
+            return candidate
+    # Plain string settings. Without an explicit branch here every other
+    # string key falls through to `return None` and the API update is
+    # silently dropped (campaign_cosy_version was affected until 2026-12-10).
+    if key == "campaign_cosy_version" and isinstance(value, str):
+        candidate = value.strip()
+        if 3 <= len(candidate) <= 32:  # mirrors the API schema bounds
+            return candidate
+    if key == "machine_identity_source" and isinstance(value, str):
+        candidate = value.strip().lower()
+        if candidate in ("generated", "device"):
             return candidate
     return None
 

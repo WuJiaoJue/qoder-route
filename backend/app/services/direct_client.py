@@ -522,7 +522,8 @@ def _build_body(messages: list[dict], model_key: str, tools: Optional[list[dict]
                 context_window: Optional[int] = None,
                 max_tokens: Optional[int] = None,
                 session_id: Optional[str] = None,
-                tool_choice: Optional[object] = None) -> str:
+                tool_choice: Optional[object] = None,
+                purpose: Optional[str] = None) -> str:
     req_id = str(uuid.uuid4())
     resolved_session_id = normalize_session_id(session_id) or str(uuid.uuid4())
     effort = _normalize_effort(reasoning_effort, model_key)
@@ -579,6 +580,35 @@ def _build_body(messages: list[dict], model_key: str, tools: Optional[list[dict]
         else:
             parameters["enable_thinking"] = False
 
+    # Native business envelope. Agent requests (the default, and the only shape
+    # the API routes emit) carry the 7-field agent form verified against j1().
+    # A caller-supplied `purpose` (a native utility label such as
+    # session_title/summary/compact/subagent) switches to the utility form from
+    # resolveUtilityBusiness(): type "utility" plus model_key/sub_task, with
+    # name and sub_task both carrying the task label.
+    if purpose:
+        business: dict[str, Any] = {
+            "product": "cli",
+            "version": qoder_version.get(),
+            "type": "utility",
+            "id": str(uuid.uuid4()),
+            "model_key": model_key,
+            "name": purpose,
+            "sub_task": purpose,
+            "begin_at": int(time.time() * 1000),
+            "stage": "start",
+        }
+    else:
+        business = {
+            "product": "cli",
+            "version": qoder_version.get(),
+            "type": "agent",
+            "id": str(uuid.uuid4()),
+            "name": _business_name(last_user_text),
+            "begin_at": int(time.time() * 1000),
+            "stage": "start",
+        }
+
     body: dict[str, Any] = {
         "request_id": req_id,
         "request_set_id": req_id,
@@ -621,18 +651,10 @@ def _build_body(messages: list[dict], model_key: str, tools: Optional[list[dict]
         "tools": [_normalize_tool(t) for t in tools] if tools else [],
         **({"tool_choice": tool_choice} if tool_choice is not None else {}),
         "parameters": parameters,
-        # Native Qoder attaches this business envelope to every agent request.
+        # Native Qoder attaches this business envelope to every request.
         # Qwen3.8's dedicated provider route requires it; without it the
         # gateway returns `[FAIL]node:oa_qwen-plus... Execution failed: null`.
-        "business": {
-            "product": "cli",
-            "version": qoder_version.get(),
-            "type": "agent",
-            "id": str(uuid.uuid4()),
-            "name": _business_name(last_user_text),
-            "begin_at": int(time.time() * 1000),
-            "stage": "start",
-        },
+        "business": business,
     }
     return json.dumps(body)
 
@@ -799,6 +821,7 @@ async def run_infer(
     machine_token: Optional[str] = None,
     machine_type: Optional[str] = None,
     machine_code: Optional[str] = None,
+    purpose: Optional[str] = None,
 ) -> AsyncGenerator[dict, None]:
     """Direct signed infer request. Yields events:
     {"type":"text"|"thinking"|"reasoning_item"|"reasoning_signature"|
@@ -808,7 +831,7 @@ async def run_infer(
     if not effective_machine_id:
         yield {"type": "error", "message": "account machine_id is required"}
         return
-    identity = machine_identity.from_fields(
+    identity = machine_identity.effective_identity(
         effective_machine_id, machine_token, machine_type, machine_code,
         account_id="(run_infer)",
     )
@@ -834,6 +857,7 @@ async def run_infer(
         max_tokens,
         resolved_session_id,
         tool_choice=tool_choice,
+        purpose=purpose,
     )
     request_system_prompt, request_chat_context = _context_strings(messages)
     effective_effort = _normalize_effort(reasoning_effort, model_key)

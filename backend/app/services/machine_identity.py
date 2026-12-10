@@ -18,17 +18,28 @@ service):
             del headers[key]
     headers.update(machineInfoHeaders())   # token/type from the umid cache
 
-The umid cache is refreshed per account (native re-fetches on account change),
-so a per-account identity is the native shape — not a deviation.
+Correction (forensics 2026-12-10): on LINUX the runtime-info binary is spawned
+WITHOUT account input (`--account-stdin` is darwin/win32 only), so the issued
+umid triple is DEVICE-level — one machine shares one token across all of its
+accounts, and the cache file is per-machine. Native `pa()` just reads that
+cache; it never fabricates per-account values.
 
-This backend serves a pool of accounts from one host. Wiring up native umid
-issuance means extracting and running Qoder's embedded fingerprint binary per
-account; until that exists, we generate per-account identities in the native
-*format* so pool traffic carries no obviously synthetic markers (a UUID in the
-88-char token slot, "5" in the 18-hex type slot) — the same class of signal the
-harness-opener gating already demonstrated upstream reads. Values are stable per
-account (persisted in the accounts table, backfilled at startup), never shared
-across accounts, and derived only from `secrets`.
+This backend serves a pool of accounts from one host. Two identity sources
+exist, selected by the `machine_identity_source` setting:
+
+  generated (default) — per-account values in native *format*, derived from
+      `secrets`, stable and persisted in the accounts table (backfilled at
+      startup). Proven against upstream; keeps each account looking like a
+      distinct device. Values never leave this module as obvious synthetic
+      markers (a UUID in the 88-char token slot, "5" in the 18-hex type slot
+      would be — the same class of signal harness-opener gating showed
+      upstream reads).
+  device — the real issued triple, read from ~/.qoder/umid-cache.json (the
+      native source) or queried fresh from the extracted runtime-info binary,
+      shared across all accounts exactly as native Linux behaves on one
+      machine. machineId stays per-account (WASM context key and
+      installation-id semantics unchanged). Falls back to the account's
+      generated values when neither cache nor binary is available.
 
 Format reference (measured from a real umid-cache.json, 2026-12):
     machineToken: 88 chars, base64url alphabet (A-Za-z0-9-_)
@@ -40,11 +51,16 @@ Format reference (measured from a real umid-cache.json, 2026-12):
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import secrets
 import socket
+import subprocess
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("qoderroute.machine_identity")
@@ -163,6 +179,149 @@ def from_account(account) -> MachineIdentity:
     )
 
 
+# ---------------------------------------------------------------------------
+# Device-level umid source (machine_identity_source=device)
+# ---------------------------------------------------------------------------
+
+_UMID_CACHE_PATH = Path.home() / ".qoder" / "umid-cache.json"
+_RUNTIME_BIN_DIR = Path.home() / ".qoder" / ".bin"
+_RUNTIME_BIN_TTL = 3600.0  # seconds; native only re-queries on account change
+_bin_cache: tuple[float, Optional[dict[str, str]]] = (0.0, None)
+_device_fallback_warned = False
+
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{88}$")
+_HEX18_RE = re.compile(r"^[0-9a-f]{18}$")
+
+
+def _valid_triple(token, mtype, code) -> bool:
+    return bool(
+        token and mtype and code
+        and _TOKEN_RE.match(token)
+        and _HEX18_RE.match(mtype)
+        and _HEX18_RE.match(code)
+    )
+
+
+def _triple_from_cache_file() -> Optional[dict[str, str]]:
+    """The on-disk cache is what native `pa()` serves; read it as-is."""
+    try:
+        data = json.loads(_UMID_CACHE_PATH.read_text(encoding="utf-8"))
+        info = data.get("info") or {}
+        token = info.get("machineToken")
+        mtype = info.get("machineType")
+        code = info.get("machineCode")
+        if _valid_triple(token, mtype, code):
+            return {
+                "machine_token": token,
+                "machine_type": mtype,
+                "machine_code": code,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _find_runtime_binary() -> Optional[str]:
+    arch = "x64" if os.uname().machine == "x86_64" else "arm64"
+    try:
+        candidates = sorted(_RUNTIME_BIN_DIR.glob(f"runtime-info-linux-{arch}-*"))
+    except Exception:
+        return None
+    for path in candidates:
+        try:
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
+def _query_runtime_binary() -> Optional[dict[str, str]]:
+    """Query the extracted fingerprint binary, as native does on refresh.
+
+    Linux spawns it with NO account input, and a plain device query needs no
+    argument (probed 2026-12-10: instant JSON on stdout, values identical to
+    the disk cache). Results are cached for an hour, failures included, so a
+    broken binary cannot spawn-storm under request load.
+    """
+    global _bin_cache
+    now = time.time()
+    if now - _bin_cache[0] < _RUNTIME_BIN_TTL:
+        return _bin_cache[1]
+    result: Optional[dict[str, str]] = None
+    try:
+        binary = _find_runtime_binary()
+        if binary:
+            proc = subprocess.run(
+                [binary],
+                capture_output=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout.decode("utf-8", "replace"))
+                token = data.get("machineToken")
+                mtype = data.get("machineType")
+                code = data.get("machineCode")
+                if _valid_triple(token, mtype, code):
+                    result = {
+                        "machine_token": token,
+                        "machine_type": mtype,
+                        "machine_code": code,
+                    }
+    except Exception:
+        logger.warning("runtime-info binary query failed", exc_info=True)
+    _bin_cache = (now, result)
+    return result
+
+
+def device_umid() -> Optional[dict[str, str]]:
+    """The real issued device-level umid triple, or None when unavailable."""
+    return _triple_from_cache_file() or _query_runtime_binary()
+
+
+def effective_identity(
+    machine_id: Optional[str],
+    machine_token: Optional[str],
+    machine_type: Optional[str],
+    machine_code: Optional[str] = None,
+    account_id: object = "?",
+) -> MachineIdentity:
+    """Resolve the identity actually sent upstream, honoring the setting.
+
+    `machine_identity_source=device` uses the real device-level umid triple
+    (shared across accounts, exactly as native Linux behaves on one machine);
+    machineId stays per-account. Any failure falls back to the account's
+    stored values so a missing cache never breaks inference.
+    """
+    global _device_fallback_warned
+    from app.services import settings_service  # lazy: avoid import cycles
+
+    source = "generated"
+    try:
+        source = str(settings_service.get("machine_identity_source") or "generated")
+    except Exception:
+        pass
+    if source == "device":
+        device = device_umid()
+        if device:
+            mid = (machine_id or "").strip() or new_machine_id()
+            return MachineIdentity(
+                mid,
+                device["machine_token"],
+                device["machine_type"],
+                device["machine_code"],
+            )
+        if not _device_fallback_warned:
+            _device_fallback_warned = True
+            logger.warning(
+                "machine_identity_source=device but no umid cache/binary "
+                "available; falling back to stored identity values"
+            )
+    return from_fields(machine_id, machine_token, machine_type, machine_code, account_id)
+
+
 def infer_replacements(identity: MachineIdentity) -> dict[str, str]:
     """Headers to set after stripping the WASM placeholders (native `pa()` shape).
 
@@ -220,7 +379,13 @@ async def for_pat(pat: str) -> Optional[MachineIdentity]:
             ).scalar_one_or_none()
             if row is None:
                 return None
-            identity = from_account(row)
+            identity = effective_identity(
+                row.machine_id,
+                row.machine_token,
+                row.machine_type,
+                row.machine_code,
+                account_id=row.id,
+            )
     except Exception:
         logger.exception("machine identity lookup failed for pat")
         return None

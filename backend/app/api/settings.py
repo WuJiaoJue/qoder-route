@@ -27,6 +27,7 @@ class SettingsUpdate(BaseModel):
     normalize_agent_fingerprint: Optional[bool] = None
     normalize_message_identity: Optional[bool] = None
     neutralize_user_content: Optional[bool] = None
+    machine_identity_source: Optional[Literal["generated", "device"]] = None
 
 
 @router.get("")
