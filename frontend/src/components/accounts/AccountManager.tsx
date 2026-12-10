@@ -66,6 +66,25 @@ function QuotaBar({ acc }: { acc: Account }) {
   const remaining = acc.quota_remaining ?? (total - used)
   const pct = total > 0 ? Math.min(used / total, 1) : 0
   const exhausted = acc.is_quota_exceeded || remaining <= 0
+  // Credits the plan quota does not cover. Shown separately rather than added
+  // into "left": each pool is spendable on a different surface (a qbot package
+  // pays for Qoder Bot runs, the org pool only once the plan quota is gone), so
+  // summing them into one number would overstate what a paid chat can spend.
+  const extraBalances = [
+    acc.dedicated_resource_remaining != null
+      ? {
+          label: acc.dedicated_resource_name || '专属积分',
+          remaining: acc.dedicated_resource_remaining,
+          total: acc.dedicated_resource_total,
+          expires: acc.dedicated_resource_expires_at
+            ? new Date(acc.dedicated_resource_expires_at * 1000).toLocaleDateString()
+            : null,
+        }
+      : null,
+    acc.org_resource_remaining != null && (acc.org_resource_cap ?? 0) > 0
+      ? { label: '组织资源包', remaining: acc.org_resource_remaining, total: acc.org_resource_cap, expires: null }
+      : null,
+  ].filter((b): b is NonNullable<typeof b> => b !== null)
 
   return (
     <div className="space-y-1.5">
@@ -102,6 +121,19 @@ function QuotaBar({ acc }: { acc: Account }) {
         <span>0</span>
         <span>{Math.round(total)} {acc.quota_unit}</span>
       </div>
+      {extraBalances.length > 0 && (
+        <div className="space-y-0.5 pt-0.5">
+          {extraBalances.map((b) => (
+            <div key={b.label} className="flex items-center justify-between text-[10px]">
+              <span className="truncate text-neutral-500" title={b.label}>{b.label}</span>
+              <span className="tabular-nums text-neutral-400">
+                {b.total != null ? `${Math.round(b.remaining)}/${Math.round(b.total)}` : Math.round(b.remaining)}
+                {b.expires ? ` · exp ${b.expires}` : ''}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

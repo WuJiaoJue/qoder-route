@@ -70,6 +70,17 @@ class AccountOut(BaseModel):
     quota_unit: str = "credits"
     is_quota_exceeded: bool = False
     quota_fetched_at: Optional[float] = None
+    # Balances outside the plan quota. None means upstream did not report them,
+    # which is not the same as a package worth 0.
+    dedicated_resource_remaining: Optional[float] = None
+    dedicated_resource_total: Optional[float] = None
+    dedicated_resource_name: Optional[str] = None
+    dedicated_resource_expires_at: Optional[float] = None
+    org_resource_remaining: Optional[float] = None
+    org_resource_cap: Optional[float] = None
+    org_id: Optional[str] = None
+    org_name: Optional[str] = None
+    available_credits: Optional[float] = None
     created_at: datetime
     updated_at: datetime
 

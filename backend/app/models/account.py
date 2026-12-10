@@ -76,5 +76,55 @@ class Account(Base):
     quota_expires_at = Column(Float, nullable=True)
     quota_fetched_at = Column(Float, nullable=True)
 
+    # Credits the plan's own quota does not cover, reported separately because
+    # upstream spends them in a different order:
+    #
+    #   dedicated_resource_remaining  campaign-granted "exclusive" credits
+    #                                 (e.g. "Qoder Bot 专属积分" — a qbot package).
+    #                                 Spent before the plan quota when the
+    #                                 matching surface is used, and it expires on
+    #                                 its own date, so it is not interchangeable
+    #                                 with the plan balance.
+    #   org_resource_remaining        the organisation's shared pool. Spent
+    #                                 when the personal plan quota is exhausted.
+    #
+    # Both are NULL when upstream did not report them, which is different from
+    # 0: an account on a plan without packages reports 0 from some endpoints and
+    # omits the field from others, and only the omission is meaningful.
+    dedicated_resource_remaining = Column(Float, nullable=True)
+    dedicated_resource_total = Column(Float, nullable=True)
+    dedicated_resource_name = Column(String(128), nullable=True)
+    dedicated_resource_expires_at = Column(Float, nullable=True)
+    org_resource_remaining = Column(Float, nullable=True)
+    org_resource_cap = Column(Float, nullable=True)
+    # The organisation the shared pool belongs to. Needed to count that pool
+    # once instead of once per member: every account in an org reports the same
+    # 500/500, so summing per account would multiply it by the member count.
+    org_id = Column(String(64), nullable=True)
+    org_name = Column(String(128), nullable=True)
+
+    @property
+    def available_credits(self):
+        """Everything this account can still spend, or None if unknown.
+
+        The plan quota and the two package pools are not interchangeable — each
+        is spendable on a different surface — so this is a *display* total, not
+        a routing input. `> 0` here does not mean a paid chat will be served;
+        it means the account is not empty. ``account_pool._row_is_routable``
+        deliberately gates on ``quota_remaining`` alone.
+
+        Returns None when no balance is known at all, so a caller can tell
+        "not reported" from "reported zero".
+        """
+        parts = [
+            self.quota_remaining,
+            self.dedicated_resource_remaining,
+            self.org_resource_remaining,
+        ]
+        known = [p for p in parts if isinstance(p, (int, float))]
+        if not known:
+            return None
+        return float(sum(known))
+
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

@@ -239,6 +239,24 @@ export function Dashboard() {
   const creditsTotal = withQuota.reduce((s, a) => s + (a.quota_total ?? 0), 0)
   const creditsLeft = withQuota.reduce((s, a) => s + (a.quota_remaining ?? 0), 0)
   const creditsPct = creditsTotal > 0 ? Math.min(creditsLeft / creditsTotal, 1) : 0
+  // Credits the plan quotas do not cover, counted across all accounts. Kept
+  // apart from `creditsLeft` because they are spent on different surfaces and
+  // some expire sooner; folding them in would report a plan as solvent when the
+  // spendable balance is still zero.
+  // Dedicated packages are per account; the org pool is one balance shared by
+  // every member, so it is collected once per org_id and never summed per
+  // account (each reports the same number, which would multiply it).
+  const orgPools = new Map<string, number>()
+  for (const a of pool?.accounts ?? []) {
+    if (typeof a.org_resource_remaining !== 'number') continue
+    const key = a.org_id || `solo:${a.id}`
+    if (!orgPools.has(key)) orgPools.set(key, a.org_resource_remaining)
+  }
+  const extraCredits = [
+    ...(pool?.accounts ?? []).map((a) => a.dedicated_resource_remaining),
+    ...Array.from(orgPools.values()),
+  ].filter((v): v is number => typeof v === 'number' && v > 0)
+  const extraCreditsTotal = extraCredits.reduce((s, v) => s + v, 0)
 
   const series = activity?.series ?? []
   const windowReq = activity?.window.requests ?? 0
@@ -278,6 +296,11 @@ export function Dashboard() {
                   {creditsTotal > 0
                     ? `of ${Math.round(creditsTotal).toLocaleString()}`
                     : 'quota not fetched'}
+                  {extraCreditsTotal > 0 && (
+                    <span className="text-neutral-400">
+                      {' '}+{Math.round(extraCreditsTotal).toLocaleString()} in packages
+                    </span>
+                  )}
                 </div>
                 {creditsTotal > 0 && (
                   <div className="mt-3 h-[4px] rounded-full overflow-hidden" style={{ background: 'rgba(255,255,255,0.07)' }}>

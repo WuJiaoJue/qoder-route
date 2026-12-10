@@ -18,6 +18,13 @@ QODER_BASE = "https://openapi.qoder.sh"
 EXCHANGE_URL = f"{QODER_BASE}/api/v1/jobToken/exchange"
 PLAN_URL = f"{QODER_BASE}/api/v2/user/plan"
 QUOTA_URL = f"{QODER_BASE}/api/v2/quota/usage"
+# `/api/v2/quota/usage` reports the plan quota and the organisation pool, but it
+# does not report campaign-granted packages. The usage page and the CLI read
+# `/sash/api/v2/me/usage` instead, which returns the same payload nested under
+# `qoderUsage` plus `dedicatedResourcePackages` — the "Qoder Bot 专属积分"
+# package shown on qoder.com. Without this call those credits are invisible, so
+# an account holding 958 spendable credits looks empty.
+USAGE_DETAIL_URL = f"{QODER_BASE}/sash/api/v2/me/usage"
 
 # Job-token cache: PAT -> (job_token, expires_at_epoch)
 _job_token_cache: dict[str, tuple[str, float]] = {}
@@ -110,12 +117,20 @@ async def _get_job_token(client: httpx.AsyncClient, pat: str) -> Optional[str]:
 
 
 def _parse_plan(plan: dict) -> dict:
-    return {
+    org = plan.get("organization") if isinstance(plan.get("organization"), dict) else {}
+    out = {
         "plan_tier": str(plan.get("user_type") or ""),
         "plan_name": str(plan.get("plan_tier_name") or plan.get("plan_tier") or ""),
         "is_paid": bool(plan.get("is_paid_plan")),
         "end_date": plan.get("end_date"),
     }
+    # The organisation identity, so the shared resource pool can be counted once
+    # instead of once per member account.
+    if org.get("org_id"):
+        out["org_id"] = str(org["org_id"])[:64]
+    if org.get("org_name"):
+        out["org_name"] = str(org["org_name"])[:128]
+    return out
 
 
 def _parse_quota(quota: dict) -> dict:
@@ -139,6 +154,57 @@ def _parse_quota(quota: dict) -> dict:
     }
 
 
+def _parse_extra_credits(detail: dict) -> dict:
+    """Extract the balances that live outside the plan quota.
+
+    Two pools are reported separately by upstream because they are spent in a
+    different order and expire independently:
+
+      ``dedicatedResourcePackages``  campaign grants, e.g. "Qoder Bot 专属积分".
+                                     Consumed first, but only on the surface
+                                     they were granted for (a qbot package covers
+                                     Qoder Bot runs, not a qfmodel chat), and
+                                     each has its own ``expiresAt``.
+      ``orgResourcePackage``         the organisation's shared pool, consumed
+                                     once the personal plan quota is exhausted.
+
+    Returns a dict whose keys are either absent (upstream said nothing) or a
+    number (upstream reported it). Absent and 0 are deliberately different: a
+    plan without packages reports zeros from some endpoints while others omit
+    the field, and "no package" must not read as "a package worth 0".
+    """
+    out: dict = {}
+    packages = detail.get("dedicatedResourcePackages")
+    if isinstance(packages, list) and packages:
+        # More than one package is possible; the account spends them in expiry
+        # order, so the soonest-expiring one is what a caller needs to see
+        # first. Its identity is kept so the panel can label it.
+        usable = [p for p in packages if isinstance(p, dict) and p.get("available")]
+        chosen = min(usable, key=lambda p: p.get("expiresAt") or float("inf")) if usable else packages[0]
+        remaining = chosen.get("remaining")
+        total = chosen.get("total")
+        out["dedicated_resource_remaining"] = float(remaining) if isinstance(remaining, (int, float)) else None
+        out["dedicated_resource_total"] = float(total) if isinstance(total, (int, float)) else None
+        label = ""
+        for entry in chosen.get("displayLabels") or []:
+            if isinstance(entry, dict) and entry.get("dimension") == "title":
+                i18n = entry.get("valueI18n") or {}
+                label = str(i18n.get("zh-CN") or i18n.get("en-US") or entry.get("value") or "")
+                break
+        out["dedicated_resource_name"] = label or str(chosen.get("name") or "") or None
+        expires = chosen.get("expiresAt")
+        out["dedicated_resource_expires_at"] = float(expires) / 1000 if isinstance(expires, (int, float)) and expires > 0 else None
+        out["dedicated_resource_count"] = len(packages)
+
+    org = detail.get("orgResourcePackage")
+    if isinstance(org, dict):
+        remaining = org.get("remaining")
+        cap = org.get("cap")
+        out["org_resource_remaining"] = float(remaining) if isinstance(remaining, (int, float)) else None
+        out["org_resource_cap"] = float(cap) if isinstance(cap, (int, float)) else None
+    return out
+
+
 async def fetch_plan_quota(pat: str) -> Optional[dict]:
     """Fetch plan + quota + userinfo for a PAT. Returns merged dict or None on failure."""
     try:
@@ -153,6 +219,7 @@ async def fetch_plan_quota(pat: str) -> Optional[dict]:
             plan: dict = {}
             quota: dict = {}
             userinfo: dict = {}
+            usage_detail: dict = {}
 
             try:
                 r = await client.get(PLAN_URL, headers=headers)
@@ -175,6 +242,21 @@ async def fetch_plan_quota(pat: str) -> Optional[dict]:
             except Exception as e:
                 logger.warning(f"userinfo fetch error: {e}")
 
+            # Dedicated/org packages only appear here, so this call is what
+            # makes campaign credits visible at all. A failure here must not
+            # fail the refresh: the plan quota still routes accounts correctly,
+            # and a missing package just means the balance stays unknown.
+            try:
+                r = await client.get(USAGE_DETAIL_URL, headers=headers)
+                if r.status_code == 200:
+                    body = r.json()
+                    inner = body.get("qoderUsage") if isinstance(body, dict) else None
+                    usage_detail = inner if isinstance(inner, dict) else {}
+                else:
+                    logger.debug("usage detail HTTP %s (packages stay unknown)", r.status_code)
+            except Exception as e:
+                logger.warning(f"usage detail fetch error: {e}")
+
             if not plan and not quota and not userinfo:
                 return None
 
@@ -184,11 +266,16 @@ async def fetch_plan_quota(pat: str) -> Optional[dict]:
             result: dict = {
                 "plan_fetched": bool(plan),
                 "quota_fetched": bool(quota),
+                "usage_detail_fetched": bool(usage_detail),
             }
             if plan:
                 result.update(_parse_plan(plan))
             if quota:
                 result.update(_parse_quota(quota))
+            # Balances outside the plan quota. The detail endpoint is the only
+            # source, so when it fails these keys are absent rather than zero.
+            if usage_detail:
+                result.update(_parse_extra_credits(usage_detail))
             result["plan_name"] = _plan_name_from_quota(
                 str(result.get("plan_tier") or ""),
                 str(result.get("plan_name") or ""),

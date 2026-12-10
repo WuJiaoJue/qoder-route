@@ -78,6 +78,16 @@ async def _migrate_account_quota_columns(conn):
         # Per-account credit reserve (0 = no reserve). Defaults to 0 so existing
         # rows keep routing exactly as before.
         "reserve_credits": "INTEGER DEFAULT 0",
+        # Report-only extra balances. NULL means "upstream did not say", which
+        # is not the same as 0, so these are added without a DEFAULT.
+        "dedicated_resource_remaining": "FLOAT",
+        "dedicated_resource_total": "FLOAT",
+        "dedicated_resource_name": "VARCHAR(128)",
+        "dedicated_resource_expires_at": "FLOAT",
+        "org_resource_remaining": "FLOAT",
+        "org_resource_cap": "FLOAT",
+        "org_id": "VARCHAR(64)",
+        "org_name": "VARCHAR(128)",
     }
     result = await conn.execute(text("PRAGMA table_info(accounts)"))
     existing = {row[1] for row in result.fetchall()}

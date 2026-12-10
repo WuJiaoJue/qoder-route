@@ -50,9 +50,14 @@ def _below_reserve(acc: Account, free_model: bool) -> bool:
     if not isinstance(reserve, (int, float)) or reserve <= 0:
         return False
     remaining = acc.quota_remaining
-    if not isinstance(remaining, (int, float)):
+    dedicated = acc.dedicated_resource_remaining
+    known = [v for v in (remaining, dedicated) if isinstance(v, (int, float))]
+    if not known:
         return False
-    return float(remaining) <= float(reserve)
+    # Count the dedicated package: it is spendable, so an account that still has
+    # package credits is not "below the reserve" just because the plan quota is
+    # gone. An account with plan quota 0 and a 958-credit package passes this.
+    return float(sum(known)) <= float(reserve)
 
 
 def _row_is_routable(
@@ -97,6 +102,8 @@ def _row_is_routable(
         acc.quota_remaining is not None
         and acc.quota_remaining <= 0
         and not ((free_model and acc.is_paid) or not acc.is_paid)
+        # A package balance is spendable, so a row is not empty while it has one.
+        and not isinstance(acc.dedicated_resource_remaining, (int, float))
     ):
         return False
     # Operator reserve: stop spending a paid account before it is drained.
@@ -313,6 +320,11 @@ class AccountPool:
                 .where(
                     (Account.quota_remaining == None)
                     | (Account.quota_remaining > 0)
+                    # A dedicated package is a separate balance, so an account
+                    # whose plan quota is 0 but whose package still holds credits
+                    # is not empty. The allowance is capped at the package's own
+                    # size, so this only rescues rows that genuinely have one.
+                    | (func.coalesce(Account.dedicated_resource_remaining, 0) > 0)
                     # Free-tier rows carry a 0/0 quota that hides personal
                     # resource-pack credits; let upstream verdicts gate them.
                     | (Account.is_paid == False)
@@ -330,11 +342,25 @@ class AccountPool:
             # row's own `reserve_credits` is a no-op when that value is 0.
             # Free-tier rows are exempt: their 0/0 quota says nothing about
             # real resource-pack credits.
+            # A dedicated package is spendable too, so it counts against the
+            # reserve even though it only covers the surface it was granted for
+            # (a qbot package pays for Qoder Bot runs, not for a qfmodel chat).
+            # Without this term an account holding 958 package credits is
+            # excluded the moment its plan quota hits 0 — which is exactly what
+            # happened on 2026-12-10: jue wu and Xzx had package credits and
+            # still read as exhausted, so every request returned 503.
+            # The authorised surface is checked upstream, not here: a request
+            # that the package cannot pay for simply bills against nothing and
+            # upstream answers with its own quota error, which parks the row.
             stmt = stmt.where(
                 (Account.is_paid == False)
                 | (Account.reserve_credits <= 0)
                 | (Account.quota_remaining == None)
-                | (Account.quota_remaining > Account.reserve_credits)
+                | (
+                    (Account.quota_remaining or 0)
+                    + func.coalesce(Account.dedicated_resource_remaining, 0)
+                    > Account.reserve_credits
+                )
             )
         result = await session.execute(stmt)
         available = list(result.scalars().all())
@@ -408,6 +434,19 @@ class AccountPool:
                 "quota_unit": "quota_unit",
                 "expires_at": "quota_expires_at",
                 "quota_fetched_at": "quota_fetched_at",
+                # Balances outside the plan quota. Persisted for the panel and
+                # for `available_credits()`; deliberately NOT part of the
+                # parking decision, because a package covers only the surface it
+                # was granted for (a qbot package pays for Qoder Bot runs, not
+                # for a qfmodel chat), so it cannot rescue an exhausted plan.
+                "dedicated_resource_remaining": "dedicated_resource_remaining",
+                "dedicated_resource_total": "dedicated_resource_total",
+                "dedicated_resource_name": "dedicated_resource_name",
+                "dedicated_resource_expires_at": "dedicated_resource_expires_at",
+                "org_resource_remaining": "org_resource_remaining",
+                "org_resource_cap": "org_resource_cap",
+                "org_id": "org_id",
+                "org_name": "org_name",
             }
             for src, dst in mapping.items():
                 if src in data and data[src] is not None:

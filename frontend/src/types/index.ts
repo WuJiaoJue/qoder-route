@@ -28,6 +28,17 @@ export interface Account {
   quota_unit: string
   is_quota_exceeded: boolean
   quota_fetched_at: number | null
+  // Balances outside the plan quota. `null` means upstream did not report them,
+  // which is not the same as a package worth 0.
+  dedicated_resource_remaining: number | null
+  dedicated_resource_total: number | null
+  dedicated_resource_name: string | null
+  dedicated_resource_expires_at: number | null
+  org_resource_remaining: number | null
+  org_resource_cap: number | null
+  org_id: string | null
+  org_name: string | null
+  available_credits: number | null
   created_at: string
   updated_at: string
 }
