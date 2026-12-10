@@ -56,9 +56,9 @@ function PlanEndChip({ epoch }: { epoch: number | null }) {
   )
 }
 
-/* ── Quota bar: used + available in credits ── */
+/* ── Credit balances: every pool rendered the same way ── */
 function QuotaBar({ acc }: { acc: Account }) {
-  if (acc.quota_total == null) {
+  if (acc.quota_total == null && acc.dedicated_resource_remaining == null && acc.org_resource_remaining == null) {
     return (
       <div className="flex items-center gap-2 text-[11px] text-neutral-600">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -69,47 +69,67 @@ function QuotaBar({ acc }: { acc: Account }) {
     )
   }
 
-  const total = acc.quota_total
-  const used = acc.quota_used ?? (acc.quota_remaining != null ? total - acc.quota_remaining : 0)
-  // "left" is the spendable balance, not just the plan quota. Upstream's own
-  // exhausted check sums the plan quota, purchased top-ups and the shared org
-  // pool, so an account at 0/3000 with 500 shared credits is not empty.
-  const remaining = acc.spendable_total ?? acc.quota_remaining ?? (total - used)
-  const pct = total > 0 ? Math.min(used / total, 1) : 0
-  // "exhausted" means nothing left to spend, not "the plan quota is gone".
-  // Matches the backend gate, which sums the plan quota, top-ups and the shared
-  // org pool, and keeps a per-surface package as its own allowance.
-  // `remaining` already sums the plan quota, top-ups and the org pool, so only
-  // the per-surface package needs an extra term.
-  const exhausted = remaining <= 0 && (acc.dedicated_resource_remaining ?? 0) <= 0
-  // Credits the plan quota does not cover. Shown separately rather than added
-  // into "left": each pool is spendable on a different surface (a qbot package
-  // pays for Qoder Bot runs, the org pool only once the plan quota is gone), so
-  // summing them into one number would overstate what a paid chat can spend.
-  const extraBalances = [
-    acc.dedicated_resource_remaining != null
-      ? {
-          label: acc.dedicated_resource_name || '专属积分',
-          remaining: acc.dedicated_resource_remaining,
-          total: acc.dedicated_resource_total,
-          expires: acc.dedicated_resource_expires_at
-            ? new Date(acc.dedicated_resource_expires_at * 1000).toLocaleDateString()
-            : null,
-        }
-      : null,
-    acc.org_resource_remaining != null && (acc.org_resource_cap ?? 0) > 0
-      ? { label: '组织资源包（全组织共享）', remaining: acc.org_resource_remaining, total: acc.org_resource_cap, expires: null }
-      : null,
-    acc.add_on_remaining != null && (acc.add_on_total ?? 0) > 0
-      ? { label: '加购额度', remaining: acc.add_on_remaining, total: acc.add_on_total, expires: null }
-      : null,
-  ].filter((b): b is NonNullable<typeof b> => b !== null)
+  // Every pool is one row of the same shape: a used and a total, or just a
+  // remaining when the total is not reported. The plan quota is not special
+  // ("used/left" above a bar plus a list below) — that split is what made the
+  // same credits appear twice (3000 used · 500 left, then 组织资源包 500/500
+  // repeating the 500) and made the pools impossible to compare.
+  type Pool = { label: string; used: number | null; total: number | null; remaining: number | null; note: string | null }
+  const pools: Pool[] = []
+
+  if (acc.quota_total != null) {
+    const total = acc.quota_total
+    const used = acc.quota_used ?? (acc.quota_remaining != null ? total - acc.quota_remaining : 0)
+    pools.push({
+      label: acc.plan_name ? `套餐 · ${acc.plan_name}` : '套餐',
+      used,
+      total,
+      remaining: acc.quota_remaining ?? total - used,
+      note: null,
+    })
+  }
+  if (acc.org_resource_remaining != null && (acc.org_resource_cap ?? 0) > 0) {
+    pools.push({
+      label: '组织资源包',
+      used: null,
+      total: acc.org_resource_cap ?? null,
+      remaining: acc.org_resource_remaining,
+      note: '全组织共享',
+    })
+  }
+  if (acc.add_on_remaining != null && (acc.add_on_total ?? 0) > 0) {
+    pools.push({
+      label: '加购额度',
+      used: null,
+      total: acc.add_on_total ?? null,
+      remaining: acc.add_on_remaining,
+      note: null,
+    })
+  }
+  if (acc.dedicated_resource_remaining != null) {
+    pools.push({
+      label: acc.dedicated_resource_name || '专属积分',
+      used: null,
+      total: acc.dedicated_resource_total ?? null,
+      remaining: acc.dedicated_resource_remaining,
+      note: acc.dedicated_resource_expires_at
+        ? `exp ${new Date(acc.dedicated_resource_expires_at * 1000).toLocaleDateString()}`
+        : null,
+    })
+  }
+
+  // One number answers "can this account serve a request": the sum upstream
+  // itself uses for its exhausted check, plus the per-surface package, which is
+  // the same allowance the backend grants it.
+  const spendable = acc.spendable_total ?? 0
+  const dedicated = acc.dedicated_resource_remaining ?? 0
+  const exhausted = spendable <= 0 && dedicated <= 0
 
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between text-[11px]">
         <span className="flex items-center gap-1.5 text-neutral-500">
-          Quota
+          Credits
           {acc.plan_name && (
             <span className="chip chip-muted ml-1">
               <Crown size={9} />
@@ -123,36 +143,31 @@ function QuotaBar({ acc }: { acc: Account }) {
             <span>exhausted</span>
           ) : (
             <>
-              <span className="text-neutral-100 font-semibold">{Math.round(used)}</span> used
-              <span className="mx-1 text-neutral-700">·</span>
-              <span>{Math.round(remaining)} left</span>
+              <span className="text-neutral-100 font-semibold">{Math.round(spendable + dedicated)}</span> left
             </>
           )}
         </span>
       </div>
-      <div className="h-[5px] rounded-full overflow-hidden" style={{ background: 'rgba(255,255,255,0.07)' }}>
-        <div
-          className="h-full rounded-full transition-[width] duration-700 ease-out"
-          style={{ width: `${pct * 100}%`, background: '#e5e5e5' }}
-        />
-      </div>
-      <div className="flex justify-between text-[10px] text-neutral-600 tabular-nums">
-        <span>0</span>
-        <span>{Math.round(total)} {acc.quota_unit}</span>
-      </div>
-      {extraBalances.length > 0 && (
-        <div className="space-y-0.5 pt-0.5">
-          {extraBalances.map((b) => (
-            <div key={b.label} className="flex items-center justify-between text-[10px]">
-              <span className="truncate text-neutral-500" title={b.label}>{b.label}</span>
-              <span className="tabular-nums text-neutral-400">
-                {b.total != null ? `${Math.round(b.remaining)}/${Math.round(b.total)}` : Math.round(b.remaining)}
-                {b.expires ? ` · exp ${b.expires}` : ''}
+      <div className="divide-y divide-white/[0.04]">
+        {pools.map((pool) => {
+          const done = pool.remaining != null && pool.remaining <= 0
+          return (
+            <div key={pool.label} className="flex items-center justify-between py-[3px] text-[10px]">
+              <span className="flex min-w-0 items-center gap-1 text-neutral-500">
+                <span className="truncate" title={pool.label}>{pool.label}</span>
+                {pool.note && <span className="shrink-0 text-neutral-600">· {pool.note}</span>}
+              </span>
+              <span className={`shrink-0 tabular-nums ${done ? 'text-neutral-600' : 'text-neutral-300'}`}>
+                {pool.remaining != null && pool.total != null
+                  ? `${Math.round(pool.remaining)} / ${Math.round(pool.total)}`
+                  : pool.remaining != null
+                    ? `${Math.round(pool.remaining)} left`
+                    : '—'}
               </span>
             </div>
-          ))}
-        </div>
-      )}
+          )
+        })}
+      </div>
     </div>
   )
 }
@@ -503,12 +518,35 @@ export function AccountManager() {
 
       {/* Aggregate credits */}
       {pool && (() => {
-        const withQuota = pool.accounts.filter((a) => a.quota_total != null && a.quota_total > 0)
+        const withQuota = pool.accounts.filter((a) => (a.quota_total ?? 0) > 0 || a.dedicated_resource_remaining != null)
         if (!withQuota.length) return null
-        const total = withQuota.reduce((s, a) => s + (a.quota_total ?? 0), 0)
-        const used = withQuota.reduce((s, a) => s + (a.quota_used ?? (a.quota_remaining != null ? (a.quota_total ?? 0) - a.quota_remaining : 0)), 0)
-        const left = withQuota.reduce((s, a) => s + (a.quota_remaining ?? 0), 0)
-        const pct = total > 0 ? Math.min(used / total, 1) : 0
+        // Plan quotas and dedicated packages add up per account. The org pool
+        // does not: every member reports the same one balance, so it is
+        // collected once per org_id and never summed per account.
+        const orgOnce = new Map<string, { remaining: number; cap: number }>()
+        for (const a of pool.accounts) {
+          if (typeof a.org_resource_remaining !== 'number' || a.org_resource_remaining <= 0) continue
+          const key = a.org_id || `solo:${a.id}`
+          if (!orgOnce.has(key)) {
+            orgOnce.set(key, { remaining: a.org_resource_remaining, cap: a.org_resource_cap ?? 0 })
+          }
+        }
+        const orgTotals = Array.from(orgOnce.values())
+
+        const planTotal = withQuota.reduce((s, a) => s + (a.quota_total ?? 0), 0)
+        const planUsed = withQuota.reduce((s, a) => s + (a.quota_used ?? (a.quota_remaining != null ? (a.quota_total ?? 0) - a.quota_remaining : 0)), 0)
+        const dedicatedRemaining = withQuota.reduce((s, a) => s + (a.dedicated_resource_remaining ?? 0), 0)
+        const dedicatedTotal = withQuota.reduce((s, a) => s + (a.dedicated_resource_total ?? 0), 0)
+        const orgRemaining = orgTotals.reduce((s, o) => s + o.remaining, 0)
+        const orgCap = orgTotals.reduce((s, o) => s + o.cap, 0)
+
+        // `left` is summed from each pool's own remaining rather than derived
+        // from `total - used`: a pool with no reported cap would otherwise make
+        // the two disagree.
+        const total = planTotal + dedicatedTotal + orgCap
+        const left = planTotal - planUsed + dedicatedRemaining + orgRemaining
+        const used = total - left
+        const pct = total > 0 ? Math.min(Math.max(used / total, 0), 1) : 0
         return (
           <motion.div variants={rise}>
             <Card className="px-5 py-4">
