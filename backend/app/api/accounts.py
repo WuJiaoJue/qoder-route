@@ -279,15 +279,28 @@ async def list_available_accounts(db: AsyncSession = Depends(get_db)):
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
+    # Mirrors `account_pool._row_is_routable`. This used to be a hand-written
+    # copy that gated on `quota_remaining > 0` alone, so an account living off
+    # its shared org pool read as unavailable here while routing served it —
+    # the panel showed "Available (4)" against 7 routable rows. Keep the two in
+    # step: the balance is the sum upstream itself uses for its exhausted check
+    # (userQuota + addOnQuota + orgResourcePackage), with the per-surface
+    # dedicated package as its own allowance.
+    balance = (
+        func.coalesce(Account.quota_remaining, 0)
+        + func.coalesce(Account.add_on_remaining, 0)
+        + func.coalesce(Account.org_resource_remaining, 0)
+    )
     stmt = select(Account).where(
         and_(
             Account.is_active == True,
             # Mirrors the routing gate: a disabled account is never "available".
             Account.enabled == True,
-            Account.is_available == True,
-            Account.is_quota_exceeded == False,
+            (Account.is_available == True) | (balance + func.coalesce(Account.dedicated_resource_remaining, 0) > 0),
+            (Account.is_quota_exceeded == False) | (balance > 0),
             (Account.quota_remaining.is_(None))
-            | (Account.quota_remaining > 0)
+            | (balance > 0)
+            | (func.coalesce(Account.dedicated_resource_remaining, 0) > 0)
             # Free-tier rows carry a 0/0 quota that hides personal
             # resource-pack credits; show them as available.
             | (Account.is_paid == False),

@@ -20,9 +20,17 @@ function getStatus(acc: Account): 'active' | 'error' | 'disabled' {
   // Operator intent outranks health: a disabled account is inert regardless of
   // its quota/failure state, so it reads as "Disabled" rather than "Error".
   if (!acc.enabled) return 'disabled'
-  if (acc.is_quota_exceeded) return 'error'
   if (acc.consecutive_failures >= 3) return 'error'
   if (acc.last_error_message) return 'error'
+  // `is_quota_exceeded` covers the PLAN quota only — upstream sets it from
+  // userQuota alone, while its own exhausted check sums that with the org pool
+  // and top-ups (qodercli's IMe). So the flag alone does not mean "empty":
+  // jue wu and qoder 2 both carry the flag with 500 shared credits standing and
+  // the backend routes them. Mirror the backend rather than the raw flag, or
+  // the panel advertises Error on accounts that are serving requests.
+  const spendable = acc.spendable_total ?? acc.quota_remaining ?? 0
+  const hasDedicated = acc.dedicated_resource_remaining != null && acc.dedicated_resource_remaining > 0
+  if (acc.is_quota_exceeded && spendable <= 0 && !hasDedicated) return 'error'
   return 'active'
 }
 
@@ -68,7 +76,12 @@ function QuotaBar({ acc }: { acc: Account }) {
   // pool, so an account at 0/3000 with 500 shared credits is not empty.
   const remaining = acc.spendable_total ?? acc.quota_remaining ?? (total - used)
   const pct = total > 0 ? Math.min(used / total, 1) : 0
-  const exhausted = (acc.is_quota_exceeded || remaining <= 0) && acc.dedicated_resource_remaining == null
+  // "exhausted" means nothing left to spend, not "the plan quota is gone".
+  // Matches the backend gate, which sums the plan quota, top-ups and the shared
+  // org pool, and keeps a per-surface package as its own allowance.
+  // `remaining` already sums the plan quota, top-ups and the org pool, so only
+  // the per-surface package needs an extra term.
+  const exhausted = remaining <= 0 && (acc.dedicated_resource_remaining ?? 0) <= 0
   // Credits the plan quota does not cover. Shown separately rather than added
   // into "left": each pool is spendable on a different surface (a qbot package
   // pays for Qoder Bot runs, the org pool only once the plan quota is gone), so

@@ -952,8 +952,20 @@ class AccountPool:
         active_stmt = select(func.count(Account.id)).where(Account.is_active == True)
         active_count = (await session.execute(active_stmt)).scalar() or 0
 
+        # Same rule as the routing gate, so the panel's "Available" count
+        # matches what can actually serve a request. Counting `is_available`
+        # alone hid rows that live off a shared org pool or a top-up (and any
+        # row parked before those pools were visible).
+        balance = (
+            func.coalesce(Account.quota_remaining, 0)
+            + func.coalesce(Account.add_on_remaining, 0)
+            + func.coalesce(Account.org_resource_remaining, 0)
+            + func.coalesce(Account.dedicated_resource_remaining, 0)
+        )
         avail_stmt = select(func.count(Account.id)).where(
-            Account.is_active == True, Account.is_available == True
+            Account.is_active == True,
+            Account.enabled == True,
+            (Account.is_available == True) | (balance > 0),
         )
         available_now = (await session.execute(avail_stmt)).scalar() or 0
 
