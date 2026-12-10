@@ -41,7 +41,14 @@ INFER_ENDPOINT_CACHE = (
     / ".cache"
     / "endpoint-cache.json"
 )
-QODER_INFER_USER_AGENT = "Bun/1.3.14"
+# Native qodercli is a Bun-compiled binary and its infer requests carry
+# `User-Agent: Bun/<embedded bun version>`. This constant must track the
+# embedded bun of the current CLI release (Cosy-Version auto-syncs from npm,
+# this does not — bump it manually when the CLI moves). To find the value for
+# the installed binary:
+#   strings ~/.qoder/bin/qodercli/qodercli-<ver> | grep -o 'Bun/[0-9.]*' | sort -u
+# 1.1.72 embeds Bun/1.4.2 (verified 2026-12-10; was stale at 1.3.14).
+QODER_INFER_USER_AGENT = "Bun/1.4.2"
 
 _signer_client: Optional[httpx.AsyncClient] = None
 _upstream_client: Optional[httpx.AsyncClient] = None
