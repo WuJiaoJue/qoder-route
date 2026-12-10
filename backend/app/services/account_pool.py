@@ -1,6 +1,6 @@
 import asyncio
 import logging
-import uuid
+
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -9,13 +9,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
-
 from app.core.database import async_session
 from app.models.account import Account
 from app.models.pool_counter import PoolCounter, CREDITS_SPENT_KEY
 from app.services import settings_service
 from app.core.config import settings
 from app.services import quota_service, logbus, conversation_affinity as affinity
+from app.services import machine_identity
 
 logger = logging.getLogger("qoderroute.pool")
 
@@ -808,8 +808,9 @@ class AccountPool:
             priority=priority,
             model_level=model_level,
             default_model=default_model,
-            # Generate unique machine_id for anti-fraud (random UUID per account)
-            machine_id=str(uuid.uuid4()),
+            # Unique per-account machine identity (UUID + native-format
+            # fingerprint fields; see services/machine_identity.py).
+            **machine_identity.generate_fields(),
         )
         session.add(account)
         try:

@@ -40,9 +40,12 @@ async def init_db():
     from app.models.request_summary import RequestSummary  # noqa
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Drop retired campaign columns BEFORE the account migration: legacy
+        # DBs carry campaign-era machine_token/machine_type columns, and the
+        # migration now owns those names for native-format fingerprints.
+        await _drop_legacy_activity_state(conn)
         await _migrate_account_quota_columns(conn)
         await _ensure_pat_unique_index(conn)
-        await _drop_legacy_activity_state(conn)
         await _drop_retired_panel_auth(conn)
         await _reactivate_all_accounts(conn)
 
@@ -65,6 +68,10 @@ async def _migrate_account_quota_columns(conn):
         "quota_expires_at": "FLOAT",
         "quota_fetched_at": "FLOAT",
         "machine_id": "VARCHAR(36)",
+        # Native-format device fingerprint fields (see services/machine_identity.py).
+        "machine_token": "VARCHAR(128)",
+        "machine_type": "VARCHAR(32)",
+        "machine_code": "VARCHAR(32)",
         # Operator enable/disable switch. Defaults to 1 so every pre-existing
         # row keeps routing exactly as before the upgrade.
         "enabled": "BOOLEAN DEFAULT 1",
@@ -84,25 +91,52 @@ async def _migrate_account_quota_columns(conn):
     # Same NULL hazard for the reserve: a NULL would make the "> reserve"
     # comparison never true and silently drop the account from paid routing.
     await conn.execute(text("UPDATE accounts SET reserve_credits = 0 WHERE reserve_credits IS NULL"))
-    # Backfill machine_id for accounts created before the column existed.
-    await _backfill_machine_ids(conn)
+    # Backfill machine identity fields for accounts created before they existed.
+    await _backfill_machine_identities(conn)
 
 
-async def _backfill_machine_ids(conn):
-    """Assign a random UUID machine_id to accounts that predate the column.
+async def _backfill_machine_identities(conn):
+    """Assign per-account machine identity fields to rows that lack them.
 
     Each account must present as a unique device to Qoder's anti-fraud, so a
-    shared/empty machine_id is unacceptable."""
-    import uuid
+    shared/empty machine_id is unacceptable. The fingerprint fields (token /
+    type / code) mirror the native umid-cache format so pool traffic carries no
+    obviously synthetic markers; see services/machine_identity.py.
+
+    Shape-aware: legacy DBs may carry campaign-era machine_token/machine_type
+    values in the old shape. Values that do not match the native format are
+    regenerated, so re-running init_db is idempotent for valid rows and
+    self-heals stale ones."""
+    import re
+
     from sqlalchemy import text
 
+    from app.services.machine_identity import generate_fields
+
+    token_re = re.compile(r"[A-Za-z0-9_-]{88}")
+    hex18_re = re.compile(r"[0-9a-f]{18}")
+
     result = await conn.execute(text(
-        "SELECT id FROM accounts WHERE machine_id IS NULL OR machine_id = ''"))
+        "SELECT id, machine_id, machine_token, machine_type, machine_code "
+        "FROM accounts"))
     rows = result.fetchall()
-    for (account_id,) in rows:
+    for account_id, machine_id, machine_token, machine_type, machine_code in rows:
+        if (machine_id and len(machine_id) == 36
+                and machine_token and token_re.fullmatch(machine_token)
+                and machine_type and hex18_re.fullmatch(machine_type)
+                and machine_code and hex18_re.fullmatch(machine_code)):
+            continue
+        fields = generate_fields()
+        # Keep an existing well-formed machine_id: it may already be in
+        # upstream rotation. Regenerate only the malformed/missing fields.
+        if machine_id and len(machine_id) == 36:
+            fields["machine_id"] = machine_id
         await conn.execute(text(
-            "UPDATE accounts SET machine_id = :mid WHERE id = :aid"),
-            {"mid": str(uuid.uuid4()), "aid": account_id})
+            "UPDATE accounts SET machine_id = :mid, machine_token = :mtok, "
+            "machine_type = :mtype, machine_code = :mcode WHERE id = :aid"),
+            {"mid": fields["machine_id"], "mtok": fields["machine_token"],
+             "mtype": fields["machine_type"], "mcode": fields["machine_code"],
+             "aid": account_id})
 
 
 async def _reactivate_all_accounts(conn):
@@ -113,12 +147,17 @@ async def _reactivate_all_accounts(conn):
 
 
 async def _drop_legacy_activity_state(conn):
-    """Remove the retired Qoder campaign identity/counter storage."""
+    """Remove the retired Qoder campaign identity/counter storage.
+
+    `machine_token` / `machine_type` are deliberately NOT dropped: they were
+    campaign-era columns once, but they are now the native-format fingerprint
+    columns (see services/machine_identity.py). On legacy DBs the migration
+    keeps whatever campaign values sit there — real umid values are better
+    than generated ones — and the backfill fills any row still missing fields.
+    """
     from sqlalchemy import text
 
     legacy_columns = (
-        "machine_token",
-        "machine_type",
         "activity_id",
         "activity_status",
         "activity_label",

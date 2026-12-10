@@ -240,8 +240,8 @@ The regression suite is local and gitignored. Run it only when `backend/tests/` 
 - **PATs Are Unique**  
   `pool.add_account` rejects a duplicate token (`ValueError`: `"This PAT is already in the pool"`) and `init_db` creates `ix_accounts_pat_token`. Do not add a second row for the same PAT.
 
-- **Per-Account `machine_id` Is Required**  
-  Each account has its own UUID `machine_id` (generated on add, backfilled at startup for legacy rows). `run_infer` errors if it is missing. There is no shared/fallback machine id.
+- **Per-Account Machine Identity Is Required**  
+  Each account has its own UUID `machine_id` (generated on add, backfilled at startup for legacy rows). `run_infer` errors if it is missing. There is no shared/fallback machine id. Accounts also carry native-format fingerprint fields (`machine_token` 88-char base64url, `machine_type`/`machine_code` 18-hex; generated on add, backfilled at startup — `services/machine_identity.py`). The WASM signer fills `Cosy-MachineToken`/`Cosy-MachineType` with placeholders (raw machineId / client type); `direct_client` strips both from the signed headers and re-adds the account's real values, mirroring native `Dh` + umid-cache behavior. Openapi calls (jobToken exchange, plan/quota/userinfo) attach the full `Cosy-Machine*` chain via `quota_service._machine_headers`. Do not send the WASM placeholder values upstream, and do not share identity fields across accounts.
 
 - **Session Affinity Headers**  
   OpenCode may send `x-session-id` or `x-session-affinity`. `direct_client.normalize_session_id` validates before the value enters the signed body; invalid/missing ids get a generated UUID. Log only the SHA-256 fingerprint, never the raw id.

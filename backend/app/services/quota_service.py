@@ -9,6 +9,7 @@ from typing import Optional
 import httpx
 
 from app.services import tls
+from app.services import machine_identity
 
 logger = logging.getLogger("qoderroute.quota")
 
@@ -36,6 +37,20 @@ def _base_headers() -> dict[str, str]:
     }
 
 
+async def _machine_headers(pat: str) -> dict[str, str]:
+    """Native-style Cosy-Machine* block for openapi calls (best-effort).
+
+    The native request pipeline attaches the full machine identity chain
+    (MachineId/Code/Token/Type/Hostname) to openapi endpoints; without it the
+    quota/exchange calls carry no device signal at all. Falls back to {} when
+    the PAT is not a pool account.
+    """
+    identity = await machine_identity.for_pat(pat)
+    if identity is None:
+        return {}
+    return machine_identity.openapi_headers(identity)
+
+
 async def _get_job_token(client: httpx.AsyncClient, pat: str) -> Optional[str]:
     """Exchange pt-* PAT for jt-* job token, cached until near expiry."""
     if not pat.startswith("pt-"):
@@ -54,7 +69,8 @@ async def _get_job_token(client: httpx.AsyncClient, pat: str) -> Optional[str]:
         try:
             resp = await client.post(
                 EXCHANGE_URL,
-                headers={**_base_headers(), "Content-Type": "application/json"},
+                headers={**_base_headers(), **await _machine_headers(pat),
+                         "Content-Type": "application/json"},
                 json={"personal_token": pat},
             )
             if resp.status_code != 200:
@@ -131,7 +147,8 @@ async def fetch_plan_quota(pat: str) -> Optional[dict]:
             if not token:
                 return None
 
-            headers = {**_base_headers(), "Authorization": f"Bearer {token}"}
+            headers = {**_base_headers(), **await _machine_headers(pat),
+                       "Authorization": f"Bearer {token}"}
 
             plan: dict = {}
             quota: dict = {}
@@ -260,7 +277,8 @@ async def get_uid(pat: str) -> Optional[str]:
                 return None
             r = await client.get(
                 f"{QODER_BASE}/api/v1/userinfo",
-                headers={**_base_headers(), "Authorization": f"Bearer {token}"},
+                headers={**_base_headers(), **await _machine_headers(pat),
+                         "Authorization": f"Bearer {token}"},
             )
             if r.status_code != 200:
                 return None

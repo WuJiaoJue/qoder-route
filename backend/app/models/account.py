@@ -17,6 +17,15 @@ class Account(Base):
     # Nullable for backwards compat; backfilled at startup for legacy rows.
     machine_id = Column(String(36), nullable=True, default=lambda: str(uuid.uuid4()))
 
+    # Device-fingerprint fields mirroring the native umid-cache.json shape
+    # (88-char base64url token, 18-hex type/code). The WASM signer fills the
+    # Cosy-MachineToken/Type headers with placeholders; direct_client strips
+    # them and re-adds these values, exactly like the native client does with
+    # its umid cache. Nullable; backfilled at startup (core/database.py).
+    machine_token = Column(String(128), nullable=True)
+    machine_type = Column(String(32), nullable=True)
+    machine_code = Column(String(32), nullable=True)
+
     # Always true — per-account disable was removed; kept for pool filters / legacy rows.
     is_active = Column(Boolean, default=True, nullable=False)
     is_available = Column(Boolean, default=True, nullable=False)

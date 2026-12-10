@@ -412,6 +412,9 @@ async def create_message(
         account_id = account.id
         pat_token = account.pat_token
         machine_id = account.machine_id
+        machine_token = account.machine_token
+        machine_type = account.machine_type
+        machine_code = account.machine_code
         leased = True
         trace.set_account(account)
         label = getattr(account, "name", None) or f"#{account.id}"
@@ -430,6 +433,9 @@ async def create_message(
                 session_id,
                 tool_choice=tool_choice,
                 machine_id=machine_id,
+                machine_token=machine_token,
+                machine_type=machine_type,
+                machine_code=machine_code,
             )
 
         try:

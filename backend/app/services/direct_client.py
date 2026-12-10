@@ -20,7 +20,7 @@ from app.services.quota_service import (
     MODEL_QUEUE_ERROR_CODE,
 )
 from app.services import qoder_version, settings_service, signer_service, tls
-from app.services import model_catalog
+from app.services import model_catalog, machine_identity
 
 logger = logging.getLogger("qoderroute.direct")
 
@@ -789,6 +789,9 @@ async def run_infer(
     tool_choice: Optional[object] = None,
     *,
     machine_id: str,
+    machine_token: Optional[str] = None,
+    machine_type: Optional[str] = None,
+    machine_code: Optional[str] = None,
 ) -> AsyncGenerator[dict, None]:
     """Direct signed infer request. Yields events:
     {"type":"text"|"thinking"|"reasoning_item"|"reasoning_signature"|
@@ -798,6 +801,10 @@ async def run_infer(
     if not effective_machine_id:
         yield {"type": "error", "message": "account machine_id is required"}
         return
+    identity = machine_identity.from_fields(
+        effective_machine_id, machine_token, machine_type, machine_code,
+        account_id="(run_infer)",
+    )
 
     jt = await get_job_token(pat)
     if not jt:
@@ -860,6 +867,13 @@ async def run_infer(
             raise ValueError("signer response is missing body or headers")
         if not isinstance(url, str) or not url.startswith(("https://", "http://")):
             raise ValueError("signer response contains an invalid URL")
+        # The WASM signer fills Cosy-MachineToken with the raw machineId and
+        # Cosy-MachineType with the client type — placeholders, not fingerprints.
+        # Native strips both from the signed output and re-adds the real
+        # per-account values from its umid cache (machine_identity mirrors that
+        # with generated native-format values).
+        machine_identity.strip_wasm_placeholders(headers)
+        headers.update(machine_identity.infer_replacements(identity))
         # qoder-server-request injects these identity headers after the WASM
         # signer returns.  The first two normally already exist; MachineOS is
         # transport-owned and therefore must be supplied here explicitly.
